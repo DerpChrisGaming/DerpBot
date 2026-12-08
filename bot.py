@@ -7,6 +7,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 from core import Store, KINDS, eligible, DEFAULT_MESSAGES
 from providers import Providers, APIError
+from stability import Metrics, LEVELS, set_logging, prune_retries, daily_backup, log_bytes
 
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/'.env')
@@ -164,15 +165,19 @@ def reset_streamers(store,guild):
 
 class Bot(discord.Client):
     def __init__(self,guilds):
-        super().__init__(intents=discord.Intents.default(),allowed_mentions=NO_MENTIONS)
+        super().__init__(intents=discord.Intents.default(),allowed_mentions=NO_MENTIONS,max_messages=None)
         self.tree=app_commands.CommandTree(self); self.guilds_allowed=guilds; self.store=Store(ROOT/'bot.sqlite3'); self.health={}; self.retry={}; self.last_discover=0; self.monitor_lock=asyncio.Lock()
         self.store.db.executescript('''
             CREATE TABLE IF NOT EXISTS stream_links(guild INTEGER NOT NULL, yt INTEGER NOT NULL UNIQUE, tw INTEGER NOT NULL UNIQUE, PRIMARY KEY(guild,yt), FOREIGN KEY(yt) REFERENCES subs(id) ON DELETE CASCADE, FOREIGN KEY(tw) REFERENCES subs(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS grouped_posts(guild INTEGER NOT NULL, yt INTEGER NOT NULL, yi TEXT NOT NULL, tw INTEGER NOT NULL, ti TEXT NOT NULL, channel INTEGER NOT NULL, message INTEGER NOT NULL, anchor TEXT NOT NULL, rendered TEXT NOT NULL, PRIMARY KEY(yt,yi), UNIQUE(tw,ti));
         '''); self.store.db.commit()
+        self.metrics=Metrics(); self.last_maintenance=0; self.last_resource_log=0; self.restart_requested=False
+        self.log_mode=self.store.getmeta('logging_mode',os.getenv('DERPBOT_LOG_LEVEL','verbose').lower())
+        if self.log_mode not in LEVELS: self.log_mode='verbose'
+        set_logging(self.log_mode)
     async def setup_hook(self):
         self.http_session=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)); self.providers=Providers(self.http_session,self.store,os.getenv('YOUTUBE_API_KEY',''),os.getenv('TWITCH_CLIENT_ID',''),os.getenv('TWITCH_CLIENT_SECRET',''))
-        log.info('Starting DerpBot v0.1.9; monitoring every 30 seconds, discovery every 120 seconds')
+        log.info('Starting DerpBot v0.2.0; monitoring every 30 seconds, discovery every 120 seconds')
         log.info('Credentials configured: YouTube=%s Twitch=%s',bool(self.providers.yt),bool(self.providers.twid and self.providers.twsecret))
         for gid in self.guilds_allowed:
             g=discord.Object(id=gid); self.tree.copy_global_to(guild=g); commands=await self.tree.sync(guild=g); log.info('Registered %s commands in server %s',len(commands),gid)
@@ -204,7 +209,7 @@ class Bot(discord.Client):
             return msg,NO_MENTIONS
         content=role.mention+'\n'+msg
         if not notify:
-            log.info('Preserving role %s in edited message; repeat ping disabled',role.id)
+            log.debug('Preserving role %s in edited message; repeat ping disabled',role.id)
             return content,NO_MENTIONS
         me=channel.guild.me
         if not role.mentionable and not (me and channel.permissions_for(me).mention_everyone):
@@ -222,10 +227,10 @@ class Bot(discord.Client):
     async def deliver(self,sub,item,kind,existing=None):
         cfg=self.store.config(sub['guild'],sub['id'],kind)
         if not cfg['enabled']:
-            if not existing: log.info('Skip %s for %s: disabled',kind,sub['name'])
+            if not existing: log.debug('Skip %s for %s: disabled',kind,sub['name'])
             return
         if not existing and not cfg['channel']:
-            log.info('Skip %s for %s: no channel configured',kind,sub['name']); return
+            log.debug('Skip %s for %s: no channel configured',kind,sub['name']); return
         if existing and not sub['updates']: return
         msg,embed,view,fingerprint=render(item,sub,kind,cfg)
         if existing and (not existing['message'] or existing['rendered']==fingerprint): return
@@ -268,7 +273,7 @@ class Bot(discord.Client):
         column,itemcol=('yt','yi') if sub['platform']=='youtube' else ('tw','ti')
         return bool(self.store.rows(f'SELECT 1 FROM grouped_posts WHERE {column}=? AND {itemcol}=?',(sub['id'],item['id'])))
     def get_item(self,sub,itemid):
-        return next((v for v,_ in self.store.items(sub['platform'],sub['source']) if v['id']==itemid),None)
+        return self.store.item(sub['platform'],sub['source'],itemid)
     async def edit_group(self,guild,ys,y,ts,t,channel_id,message_id,anchor,existing=None):
         # Send a complete group directly when neither platform has announced. Edits never ping.
         key=('group',ys['id'],y['id'],ts['id'],t['id'])
@@ -305,7 +310,9 @@ class Bot(discord.Client):
             self.health['delivery']=f'Grouped announcement: {type(e).__name__}'; return False
     async def reconcile_groups(self):
         # Existing groups remain paired even after one platform ends or a link is removed.
-        for g in self.store.rows('SELECT * FROM grouped_posts WHERE message!=0'):
+        for g in self.store.rows("""SELECT g.* FROM grouped_posts g WHERE g.message!=0 AND EXISTS (
+            SELECT 1 FROM items i JOIN subs s ON s.platform=i.platform AND s.source=i.source
+            WHERE i.archived=0 AND ((s.id=g.yt AND i.id=g.yi) OR (s.id=g.tw AND i.id=g.ti)))"""):
             if g['guild'] not in self.guilds_allowed: continue
             ys=self.store.sub(g['guild'],g['yt']); ts=self.store.sub(g['guild'],g['tw'])
             if not ys or not ts or ys['paused'] or ts['paused'] or not (ys['updates'] and ts['updates']): continue
@@ -320,17 +327,17 @@ class Bot(discord.Client):
             if guild not in self.guilds_allowed: continue
             ys=self.store.sub(guild,link['yt']); ts=self.store.sub(guild,link['tw'])
             if not ys or not ts or ys['paused'] or ts['paused']: continue
-            yl=[v for v,_ in self.store.items('youtube',ys['source']) if v['state']=='live']
-            tl=[v for v,_ in self.store.items('twitch',ts['source']) if v['state']=='live']
+            yl=[v for v,_ in self.store.work_items('youtube',ys['source']) if v['state']=='live']
+            tl=[v for v,_ in self.store.work_items('twitch',ts['source']) if v['state']=='live']
             if len(yl)!=1 or len(tl)!=1: continue
             y,t=yl[0],tl[0]
             if self.grouped(ys,y) or self.grouped(ts,t): continue
             yc=self.store.config(guild,ys['id'],'youtube_live'); tc=self.store.config(guild,ts['id'],'twitch_live')
             if not group_compatible(y,t,yc,tc):
-                log.info('Pair not eligible for grouping: %s; channels=%s/%s enabled=%s/%s start difference=%ss',ys['name'],yc['channel'],tc['channel'],yc['enabled'],tc['enabled'],abs(y.get('started',0)-t.get('started',0))); continue
+                log.debug('Pair not eligible for grouping: %s; channels=%s/%s enabled=%s/%s start difference=%ss',ys['name'],yc['channel'],tc['channel'],yc['enabled'],tc['enabled'],abs(y.get('started',0)-t.get('started',0))); continue
             yd=self.store.delivery(ys['id'],y['id'],'youtube_live'); td=self.store.delivery(ts['id'],t['id'],'twitch_live')
             if yd and td:
-                log.info('Pair already has two deliveries; no retroactive merge: %s',ys['name']); continue
+                log.debug('Pair already has two deliveries; no retroactive merge: %s',ys['name']); continue
             if not yd and not td:
                 # Both platforms already detected: send the final embed with its one role ping.
                 anchor='youtube' if y['started']<=t['started'] else 'twitch'
@@ -347,7 +354,7 @@ class Bot(discord.Client):
         held=await self.reconcile_groups()
         for sub in self.store.rows('SELECT * FROM subs WHERE paused=0'):
             if sub['guild'] not in self.guilds_allowed: continue
-            for item,_ in self.store.items(sub['platform'],sub['source']):
+            for item,_ in self.store.work_items(sub['platform'],sub['source']):
                 kind=eligible(item,sub)
                 is_grouped=self.grouped(sub,item)
                 livekind=sub['platform']+'_live'
@@ -370,17 +377,34 @@ class Bot(discord.Client):
             await self.monitor_pass()
     async def monitor_pass(self):
         started=time.monotonic()
+        prune_retries(self.retry,started)
+        try:
+            rss,cpu=self.metrics.sample()
+            if not self.last_resource_log or started-self.last_resource_log>=300:
+                self.last_resource_log=started
+                log.info('Resources: RAM %.1f MiB; CPU %.1f%% of one logical core; uptime %s; retries %s',rss/1048576,cpu,self.metrics.uptime(),len(self.retry))
+        except Exception: log.exception('Resource sampling failed')
+        if not self.last_maintenance or started-self.last_maintenance>=3600:
+            self.last_maintenance=started
+            try:
+                name=await asyncio.to_thread(daily_backup,ROOT/'bot.sqlite3',ROOT/'backups')
+                self.health['backup']=name
+                archived=self.store.archive_history()
+                log.info('Maintenance complete: backup=%s; %s old items archived',name,archived)
+            except Exception as e:
+                self.health['backup']='Failed: '+type(e).__name__
+                log.exception('Database maintenance failed')
         discover=started-self.last_discover>=120 or not self.last_discover
-        log.info('=== Monitoring cycle started: YouTube discovery=%s ===',discover)
+        log.debug('=== Monitoring cycle started: YouTube discovery=%s ===',discover)
         if discover: self.last_discover=time.monotonic()
         async def check(name,job):
             try:
-                await job; self.health[name]='OK — '+time.strftime('%H:%M:%S'); log.info('%s polling complete',name)
+                await job; self.health[name]='OK — '+time.strftime('%H:%M:%S'); log.debug('%s polling complete',name)
             except Exception as e: self.health[name]=str(e)[:200] if isinstance(e,APIError) else type(e).__name__; log.warning('%s monitor: %s',name,self.health[name])
         await asyncio.gather(check('YouTube',self.providers.poll_youtube(discover)),check('Twitch',self.providers.poll_twitch()))
         try: await self.dispatch_announcements()
         except Exception: log.exception('Dispatch failed')
-        log.info('=== Monitoring cycle finished in %.1fs ===',time.monotonic()-started)
+        log.debug('=== Monitoring cycle finished in %.1fs ===',time.monotonic()-started)
     @monitor.before_loop
     async def before_monitor(self): await self.wait_until_ready()
 
@@ -769,18 +793,56 @@ def install_commands(bot):
         cfg=bot.store.config(i.guild_id,sub['id'],kind); platform='twitch' if kind=='twitch_live' else 'youtube'; state='scheduled' if kind=='scheduled' else 'upload' if kind=='upload' else 'live'
         item={'platform':platform,'state':state,'title':'Example announcement (TEST)','url':'https://www.twitch.tv/' if platform=='twitch' else 'https://www.youtube.com/','scheduled':int(time.time())+3600,'started':int(time.time())}
         msg,embed,view,_=render(item,sub,kind,cfg); await i.response.send_message('**TEST — no notifications sent**\n'+msg,embed=embed,view=view,allowed_mentions=NO_MENTIONS)
-    @tree.command(description='Check monitoring status and API configuration.')
+    @tree.command(description='Check monitoring status, resources and API configuration.')
     @app_commands.default_permissions(manage_guild=True)
     async def status(i:discord.Interaction):
         if not await guard(i): return
-        lines=['Bot online',f'YouTube key: {"configured" if bot.providers.yt else "missing"}',f'Twitch credentials: {"configured" if bot.providers.twid and bot.providers.twsecret else "missing"}',f'Fallback searches today: {bot.store.getmeta("search_count","0")}/80']+[f'{k}: {v}' for k,v in bot.health.items()]
-        await reply(i,'\n'.join(lines))
+        m=bot.metrics
+        memory=f'{m.rss/1048576:.1f} MiB (sampled peak {m.peak/1048576:.1f} MiB)' if m.rss is not None else 'Awaiting first sample'
+        cpu=f'{m.cpu:.1f}% of one logical CPU' if m.cpu is not None else 'Awaiting first sample'
+        count=bot.store.rows('SELECT COUNT(*) FROM subs WHERE guild=? AND paused=0',(i.guild_id,))[0][0]
+        active,archived=bot.store.rows('SELECT COALESCE(SUM(archived=0),0),COALESCE(SUM(archived=1),0) FROM items')[0]
+        embed=discord.Embed(title='DerpBot v0.2.0 — System Status',color=0x248046 if bot.is_ready() else 0xEAB308)
+        for label,value in [('RAM',memory),('CPU',cpu),('Uptime',m.uptime()),('Logging',bot.log_mode.title()),('Log storage',f'{log_bytes(ROOT)/1048576:.2f} MiB'),('Active accounts (this server)',str(count)),('History (working / archived)',f'{active} / {archived}'),('Pending retries',str(len(bot.retry))),('YouTube key','Configured' if bot.providers.yt else 'Missing'),('Twitch credentials','Configured' if bot.providers.twid and bot.providers.twsecret else 'Missing'),('Fallback searches today',bot.store.getmeta('search_count','0')+'/80')]:
+            embed.add_field(name=label,value=value,inline=True)
+        for k,v in bot.health.items(): embed.add_field(name=k,value=str(v)[:300],inline=False)
+        embed.set_footer(text='Resource samples every 30 seconds; CPU may exceed 100% on multiple cores.')
+        await i.response.send_message(embed=embed,ephemeral=True,allowed_mentions=NO_MENTIONS)
+    async def owner_guard(i):
+        if not await guard(i): return False
+        try:
+            app=await bot.application_info()
+            owner_id=app.team.owner_id if app.team else app.owner.id
+        except Exception:
+            await reply(i,'Could not verify application ownership. Try again later.'); return False
+        if i.user.id!=owner_id:
+            await reply(i,'Only the Discord application owner can change global runtime settings.'); return False
+        return True
+    @tree.command(description='Set global console and file logging verbosity (owner only).')
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.choices(mode=[app_commands.Choice(name='Normal',value='normal'),app_commands.Choice(name='Verbose',value='verbose'),app_commands.Choice(name='Errors only',value='errors')])
+    async def loglevel(i:discord.Interaction,mode:str):
+        if not await owner_guard(i): return
+        if mode not in LEVELS: return await reply(i,'Invalid logging mode.')
+        bot.store.meta('logging_mode',mode); bot.log_mode=mode; set_logging(mode)
+        await reply(i,f'Logging mode changed to **{mode}** and saved for future startups.')
+    @tree.command(description='Restart DerpBot using its supported launcher (owner only).')
+    @app_commands.default_permissions(manage_guild=True)
+    async def restart(i:discord.Interaction):
+        if not await owner_guard(i): return
+        if os.getenv('DERPBOT_RESTART_SUPPORTED')!='1': return await reply(i,'Restart is unavailable without a compatible launcher or hosting supervisor.')
+        await reply(i,'Restart requested. DerpBot will finish the current monitoring cycle and restart.')
+        async with bot.monitor_lock:
+            if bot.restart_requested: return
+            bot.restart_requested=True
+            log.warning('Owner requested restart')
+            await bot.close()
     @tree.command(description='Show creators currently detected as live.')
     async def live(i:discord.Interaction):
         if i.guild_id not in bot.guilds_allowed: return await reply(i,'Server not authorized.')
         lines=[]
         for sub in bot.store.rows('SELECT * FROM subs WHERE guild=? AND paused=0',(i.guild_id,)):
-            for item,_ in bot.store.items(sub['platform'],sub['source']):
+            for item,_ in bot.store.work_items(sub['platform'],sub['source']):
                 if item['state']=='live': lines.append(f'**{sub["name"]}** ({sub["platform"]}) — {item["url"]}')
         await reply(i,('\n'.join(lines) or 'No live creators detected.')[:1900])
     @tree.error
@@ -797,3 +859,4 @@ if __name__=='__main__':
     except ValueError: raise SystemExit('DISCORD_GUILD_IDS must contain numeric server IDs.')
     if not token or not guilds: raise SystemExit('Set DISCORD_TOKEN and DISCORD_GUILD_IDS in .env first.')
     bot=Bot(guilds); install_commands(bot); bot.run(token,log_handler=None)
+    if bot.restart_requested: raise SystemExit(75)

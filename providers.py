@@ -32,10 +32,10 @@ class Providers:
     async def request(self,url,params=None,headers=None,method='GET',data=None):
         endpoint=urlparse(url).netloc+urlparse(url).path
         started=time.monotonic()
-        log.info('API %s %s',method,endpoint)
+        log.debug('API %s %s',method,endpoint)
         try:
             async with self.http.request(method,url,params=params,headers=headers,data=data) as r:
-                log.info('API %s -> HTTP %s (%.2fs)',endpoint,r.status,time.monotonic()-started)
+                log.debug('API %s -> HTTP %s (%.2fs)',endpoint,r.status,time.monotonic()-started)
                 if r.status>=400:
                     # Do not log URL, response body, or secrets.
                     try:
@@ -64,7 +64,7 @@ class Providers:
         raise APIError('Twitch authentication failed')
     async def resolve(self,platform,value):
         key,value=identifier(platform,value)
-        log.info('Resolving %s channel %s',platform,value)
+        log.debug('Resolving %s channel %s',platform,value)
         if platform=='youtube':
             r=await self.youtube('channels',part='snippet,contentDetails',**{key:value}); items=r.get('items',[])
             if not items: raise ValueError('YouTube channel not found.')
@@ -78,7 +78,7 @@ class Providers:
                 if r.status!=200:
                     log.warning('YouTube feed %s HTTP %s',source,r.status); return []
                 root=ET.fromstring(await r.text()); found=[e.text for e in root.findall('.//{http://www.youtube.com/xml/schemas/2015}videoId') if e.text]
-                log.info('YouTube feed %s returned %s videos',source,len(found)); return found
+                log.debug('YouTube feed %s returned %s videos',source,len(found)); return found
         except Exception as e:
             log.warning('YouTube feed %s failed: %s',source,type(e).__name__); return []
     async def discover_search(self,sources):
@@ -87,24 +87,24 @@ class Providers:
         if self.store.getmeta('search_day')!=day:
             self.store.meta('search_day',day); self.store.meta('search_count',0)
         if int(self.store.getmeta('search_count','0'))>=80 or now-int(self.store.getmeta('search_last','0'))<1200:
-            log.info('YouTube fallback search skipped: quota/cooldown'); return {}
+            log.debug('YouTube fallback search skipped: quota/cooldown'); return {}
         if not sources: return {}
         jobs=[(s['id'],kind) for s in sources for kind in ('upcoming','live')]
         source,kind=min(jobs,key=lambda j:int(self.store.getmeta('search:'+':'.join(j),'0')))
         self.store.meta('search_last',now); self.store.meta('search_count',int(self.store.getmeta('search_count','0'))+1); self.store.meta('search:'+source+':'+kind,now)
         try:
-            log.info('YouTube fallback search: channel=%s kind=%s',source,kind)
+            log.debug('YouTube fallback search: channel=%s kind=%s',source,kind)
             r=await self.youtube('search',part='snippet',channelId=source,type='video',eventType=kind,maxResults=50)
             return {source:[v['id']['videoId'] for v in r.get('items',[]) if 'videoId' in v['id']]}
         except APIError as e: log.warning('YouTube fallback search: %s',e); return {}
     async def poll_youtube(self,discover=True):
         sources=self.store.sources('youtube'); ids={}; tracked={}
-        log.info('YouTube polling: %s channels, discovery=%s',len(sources),discover)
+        log.debug('YouTube polling: %s channels, discovery=%s',len(sources),discover)
         if not sources: return
         fallback=await self.discover_search(sources) if discover else {}
         for s in sources:
-            source=s['id']; old=self.store.items('youtube',source)
-            log.info('Checking YouTube: %s (%s)',s['name'],source)
+            source=s['id']; old=self.store.work_items('youtube',source)
+            log.debug('Checking YouTube: %s (%s)',s['name'],source)
             active={v['id']:(v,m) for v,m in old if v['state'] in ('scheduled','live','pending')}; tracked.update(active)
             for id in active: ids[id]=source
             if discover:
@@ -113,36 +113,34 @@ class Providers:
                     r=await self.youtube('playlistItems',part='contentDetails',playlistId=s['playlist'],maxResults=25)
                     found.update(v['contentDetails']['videoId'] for v in r.get('items',[]) if 'videoId' in v.get('contentDetails',{}))
                 except APIError as e: log.warning('YouTube uploads discovery: %s',e)
-                log.info('YouTube %s: %s discovery candidates; %s previously tracked',s['name'],len(found),len(active))
+                log.debug('YouTube %s: %s discovery candidates; %s previously tracked',s['name'],len(found),len(active))
                 for id in found: ids[id]=source
-        log.info('YouTube verifying %s unique video IDs',len(ids))
-        previous={v['id']:v for s in sources for v,_ in self.store.items('youtube',s['id'])}
+        log.debug('YouTube verifying %s unique video IDs',len(ids))
         for group in chunks(ids):
             r=await self.youtube('videos',part='snippet,liveStreamingDetails,status',id=','.join(group)); returned=set()
             for v in r.get('items',[]):
                 id=v['id']; source=ids.get(id)
                 if not source or v.get('snippet',{}).get('channelId')!=source: continue
-                returned.add(id); item=youtube_item(v,source)
+                returned.add(id); item=youtube_item(v,source); old=self.store.item('youtube',source,id) or {}
                 if item['state']=='cancelled' and id in tracked:
                     self.store.absent(*tracked[id],threshold=3)
                 else: self.store.observe(item)
-                old=previous.get(id,{})
                 if old.get('state')!=item['state'] or old.get('scheduled')!=item.get('scheduled') or old.get('title')!=item.get('title'):
                     log.info('YouTube observation %s: %s -> %s | %r | scheduled=%s started=%s ended=%s',id,old.get('state','new'),item['state'],item['title'],item.get('scheduled'),item.get('started'),item.get('ended'))
             for id in set(group)-returned:
                 if id in tracked:
-                    log.info('YouTube tracked item %s missing: confirmation %s/3',id,tracked[id][1]+1)
+                    log.debug('YouTube tracked item %s missing: confirmation %s/3',id,tracked[id][1]+1)
                     self.store.absent(*tracked[id],threshold=3)
     async def poll_twitch(self):
         sources=self.store.sources('twitch')
-        log.info('Twitch polling: %s channels',len(sources))
+        log.debug('Twitch polling: %s channels',len(sources))
         for group in chunks(sources,100):
             r=await self.twitch('streams',[('user_id',s['id']) for s in group]+[('first','100')]); live={}
             for v in r.get('data',[]):
                 item=twitch_item(v); live[item['source']]=item['id']; self.store.observe(item)
             for s in group:
-                log.info('Twitch %s (%s): %s',s['name'],s['id'],'LIVE '+live[s['id']] if s['id'] in live else 'offline')
-                for old,missing in self.store.items('twitch',s['id']):
+                log.debug('Twitch %s (%s): %s',s['name'],s['id'],'LIVE '+live[s['id']] if s['id'] in live else 'offline')
+                for old,missing in self.store.work_items('twitch',s['id']):
                     if old['id']!=live.get(s['id']) and old['state'] in ('live','pending','scheduled'):
-                        log.info('Twitch tracked item %s missing: confirmation %s/2',old['id'],missing+1)
+                        log.debug('Twitch tracked item %s missing: confirmation %s/2',old['id'],missing+1)
                         self.store.absent(old,missing,2)

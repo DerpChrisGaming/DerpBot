@@ -39,6 +39,13 @@ class Store:
         CREATE TABLE IF NOT EXISTS deliveries(sub INTEGER, item TEXT, kind TEXT, channel INTEGER,message INTEGER, rendered TEXT,PRIMARY KEY(sub,item,kind),FOREIGN KEY(sub) REFERENCES subs(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
         '''); self.db.commit()
+        columns={r[1] for r in self.db.execute('PRAGMA table_info(items)')}
+        with self.db:
+            if 'changed' not in columns:
+                self.db.execute('ALTER TABLE items ADD COLUMN changed INTEGER NOT NULL DEFAULT 0')
+                self.db.execute('UPDATE items SET changed=?',(int(time.time()),))
+            if 'archived' not in columns: self.db.execute('ALTER TABLE items ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+            self.db.execute('CREATE INDEX IF NOT EXISTS items_work ON items(platform,source,archived)')
     def run(self,sql,args=()):
         with self.db: return self.db.execute(sql,args)
     def rows(self,sql,args=()): return self.db.execute(sql,args).fetchall()
@@ -62,8 +69,21 @@ class Store:
         self.run('INSERT OR REPLACE INTO configs VALUES(?,?,?,?)',(guild,sub,kind,json.dumps(data)))
     def items(self,platform,source):
         return [(json.loads(r['data']),r['missing']) for r in self.rows('SELECT data,missing FROM items WHERE platform=? AND source=?',(platform,source))]
+    def work_items(self,platform,source):
+        return [(json.loads(r['data']),r['missing']) for r in self.rows('SELECT data,missing FROM items WHERE platform=? AND source=? AND archived=0',(platform,source))]
+    def item(self,platform,source,id):
+        r=self.rows('SELECT data FROM items WHERE platform=? AND source=? AND id=?',(platform,source,id))
+        return json.loads(r[0]['data']) if r else None
+    def archive_history(self,now=None):
+        # Keep all historical IDs and deliveries; only remove old terminal records from hot scans.
+        cutoff=(int(time.time()) if now is None else now)-30*86400
+        return self.run("UPDATE items SET archived=1 WHERE archived=0 AND changed<? AND json_extract(data,'$.state') IN ('upload','ended','cancelled')",(cutoff,)).rowcount
     def put(self,item,missing=0):
-        self.run('INSERT OR REPLACE INTO items VALUES(?,?,?,?,?)',(item['platform'],item['source'],item['id'],json.dumps(item),missing))
+        self.run("""INSERT INTO items(platform,source,id,data,missing,changed,archived) VALUES(?,?,?,?,?,?,0)
+            ON CONFLICT(platform,source,id) DO UPDATE SET
+            changed=CASE WHEN json_extract(items.data,'$.state') IS NOT json_extract(excluded.data,'$.state') THEN excluded.changed ELSE items.changed END,
+            archived=CASE WHEN json_extract(items.data,'$.state') IS NOT json_extract(excluded.data,'$.state') OR json_extract(excluded.data,'$.state') IN ('scheduled','live','pending') THEN 0 ELSE items.archived END,
+            data=excluded.data,missing=excluded.missing""",(item['platform'],item['source'],item['id'],json.dumps(item),missing,int(time.time())))
     def observe(self,item):
         old=self.rows('SELECT data FROM items WHERE platform=? AND source=? AND id=?',(item['platform'],item['source'],item['id']))
         if old:
